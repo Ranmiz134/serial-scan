@@ -14,6 +14,8 @@ textarea{width:100%;font:18px ui-monospace,Menlo,monospace;letter-spacing:.05em;
 button{font:600 17px inherit;font-family:inherit;border:0;border-radius:14px;padding:15px;width:100%;margin-top:10px;background:#111;color:#fff}
 button.sec{background:#e3ded2;color:#111}
 button:disabled{opacity:.4}
+#reader{margin-top:10px;border-radius:14px;overflow:hidden;background:#000;display:none}
+#reader video{width:100%!important;display:block}
 .cam{position:relative;margin-top:10px;border-radius:14px;overflow:hidden;background:#000;display:none}
 .cam video{width:100%;display:block;max-height:50vh;object-fit:cover}
 .cam .frame{position:absolute;inset:18% 6%;border:3px solid #fff8;border-radius:10px;pointer-events:none}
@@ -33,85 +35,112 @@ details{margin-top:12px;font-size:14px}pre{white-space:pre-wrap;word-break:break
 <textarea id="list" rows="5" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="AB12&#10;C3D4E5F6"></textarea>
 <div class="hint" id="count">אפשר גם עם פסיקים או רווחים. מינימום 3 תווים.</div>
 
-<div class="cam" id="cam"><video id="video" playsinline muted></video><div class="frame"></div></div>
-<button id="start">פתח מצלמה</button>
-<button id="scan" style="display:none">סרוק</button>
-<button class="sec" id="photo">צלם / בחר תמונה</button>
-<input type="file" id="file" accept="image/*" capture="environment" hidden>
+<div id="reader"></div>
+<button id="start">התחל סריקה אוטומטית</button>
+<button class="sec" id="stop" style="display:none">עצור מצלמה</button>
 <button class="sec" id="reset" style="display:none">אפס תוצאות</button>
 <div id="status" role="status"></div>
 <div id="out"></div>
-<details id="rawd" style="display:none"><summary>הטקסט שנקרא</summary><pre id="raw"></pre></details>
+<details id="rawd" style="display:none"><summary>מה שנקרא (ברקוד וטקסט)</summary><pre id="raw"></pre></details>
 <div class="hint" style="margin-top:18px">התמונה נקראת בטלפון. לא נשמר ולא נשלח כלום.</div>
 
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const norm=s=>s.toUpperCase().replace(/[^A-Z0-9]/g,'');
 const fold=s=>norm(s).replace(/[O0QD]/g,'0').replace(/[I1L]/g,'1').replace(/[S5]/g,'5').replace(/[B8]/g,'8').replace(/[Z2]/g,'2').replace(/[G6]/g,'6');
 const parse=r=>[...new Set(r.split(/[\n,;\s]+/).map(norm).filter(Boolean))];
-let seenText='';            // accumulated OCR text across scans
-let stream=null, worker=null;
+let seenText='';
+let qr=null, worker=null, running=false, busy=false, timer=null, lastFound=0;
 const LABEL={exact:'נמצא',similar:'כנראה נמצא',none:'לא נמצא',short:'קצר מדי (3+)'};
 
-function render(){
+function compute(){
   const ser=parse($('list').value);
-  $('count').textContent=ser.length?ser.length+' סיריאלים לחיפוש':'אפשר גם עם פסיקים או רווחים. מינימום 3 תווים.';
-  if(!seenText){$('out').innerHTML='';return;}
   const t=norm(seenText), ft=fold(seenText);
-  const hits=ser.map(s=>{
+  return ser.map(s=>{
     if(s.length<3)return{s,k:'short'};
     if(t.includes(s))return{s,k:'exact'};
     const i=ft.indexOf(fold(s));
     if(i>=0)return{s,k:'similar',seen:t.slice(i,i+s.length)};
     return{s,k:'none'};
   });
+}
+function render(){
+  const ser=parse($('list').value);
+  $('count').textContent=ser.length?ser.length+' סיריאלים לחיפוש':'אפשר גם עם פסיקים או רווחים. מינימום 3 תווים.';
+  if(!ser.length){$('out').innerHTML='';return;}
+  const hits=compute();
   const f=hits.filter(h=>h.k==='exact'||h.k==='similar').length;
-  const cls=hits.length&&f===hits.length?'s-all':f?'s-some':'s-none';
+  const cls=f===hits.length?'s-all':f?'s-some':'s-none';
   $('out').innerHTML='<div class="sum '+cls+'">נמצאו '+f+' מתוך '+hits.length+'</div><ul>'+hits.map(h=>'<li class="'+(h.k==='short'?'none':h.k)+'"><b>'+h.s+'</b><span>'+LABEL[h.k]+(h.seen?' (נקרא '+h.seen+')':'')+'</span></li>').join('')+'</ul>';
+  if(f>lastFound&&running){ if(navigator.vibrate)navigator.vibrate(120); beep(); }
+  lastFound=f;
+}
+function beep(){try{const c=new (window.AudioContext||window.webkitAudioContext)();const o=c.createOscillator();o.frequency.value=880;o.connect(c.destination);o.start();setTimeout(()=>{o.stop();c.close()},120);}catch(e){}}
+function addText(txt,src){
+  if(!txt||!txt.trim())return;
+  seenText+=' '+txt;
+  const raw=$('raw');raw.textContent=(src+': '+txt.trim().replace(/\s+/g,' ')+'\n'+raw.textContent).slice(0,3000);
+  $('rawd').style.display='block';$('reset').style.display='block';
+  render();
 }
 $('list').addEventListener('input',render);
 
-async function getWorker(){
-  if(worker)return worker;
-  $('status').textContent='טוען את הקורא (בפעם הראשונה לוקח כמה שניות)…';
-  worker=await Tesseract.createWorker('eng');
-  await worker.setParameters({tessedit_pageseg_mode:'11'});
-  return worker;
-}
-async function ocr(source){
-  if(!parse($('list').value).length){$('status').textContent='קודם הכנס סיריאלים לחיפוש.';return;}
-  $('scan').disabled=$('photo').disabled=true;
+async function ocrLoop(){
+  if(!running||busy)return;
+  const v=document.querySelector('#reader video');
+  if(!v||!v.videoWidth||!worker)return;
+  busy=true;
   try{
-    const w=await getWorker();
-    $('status').textContent='קורא…';
     const c=document.createElement('canvas');
-    const sw=source.videoWidth||source.width, sh=source.videoHeight||source.height;
-    const sc=Math.min(1,2000/Math.max(sw,sh));
-    c.width=Math.round(sw*sc);c.height=Math.round(sh*sc);
-    const g=c.getContext('2d');g.filter='grayscale(1) contrast(1.4)';g.drawImage(source,0,0,c.width,c.height);
-    const {data}=await w.recognize(c);
-    seenText+=' '+data.text;
-    $('raw').textContent=seenText.trim();$('rawd').style.display='block';$('reset').style.display='block';
-    $('status').textContent='הסריקה הסתיימה. אפשר לסרוק שוב והתוצאות מצטברות.';
-    render();
-  }catch(e){$('status').textContent='הסריקה נכשלה: '+(e.message||e);}
-  finally{$('scan').disabled=$('photo').disabled=false;}
+    const sc=Math.min(1,1600/Math.max(v.videoWidth,v.videoHeight));
+    c.width=Math.round(v.videoWidth*sc);c.height=Math.round(v.videoHeight*sc);
+    const g=c.getContext('2d');g.filter='grayscale(1) contrast(1.4)';g.drawImage(v,0,0,c.width,c.height);
+    const {data}=await worker.recognize(c);
+    addText(data.text,'טקסט');
+  }catch(e){}
+  busy=false;
 }
-$('start').onclick=async()=>{
+async function initOcr(){
   try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
-    $('video').srcObject=stream;await $('video').play();
-    $('cam').style.display='block';$('start').style.display='none';$('scan').style.display='block';
-  }catch(e){$('status').textContent='אין גישה למצלמה. אשר הרשאה, או השתמש ב"צלם / בחר תמונה".';}
+    worker=await Tesseract.createWorker('eng');
+    await worker.setParameters({tessedit_pageseg_mode:'11'});
+  }catch(e){worker=null;}
+}
+
+$('start').onclick=async()=>{
+  if(!parse($('list').value).length){$('status').textContent='קודם הכנס סיריאלים לחיפוש.';return;}
+  if(typeof Html5Qrcode==='undefined'){$('status').textContent='ספריית הסריקה לא נטענה. בדוק חיבור לאינטרנט.';return;}
+  if(!window.isSecureContext){$('status').textContent='מצלמה דורשת חיבור מאובטח (HTTPS).';return;}
+  try{
+    $('status').textContent='מפעיל מצלמה אחורית…';
+    $('reader').style.display='block';
+    qr=new Html5Qrcode('reader',{formatsToSupport:[
+      Html5QrcodeSupportedFormats.CODE_128,Html5QrcodeSupportedFormats.CODE_39,Html5QrcodeSupportedFormats.CODE_93,
+      Html5QrcodeSupportedFormats.EAN_13,Html5QrcodeSupportedFormats.EAN_8,Html5QrcodeSupportedFormats.UPC_A,
+      Html5QrcodeSupportedFormats.ITF,Html5QrcodeSupportedFormats.CODABAR,Html5QrcodeSupportedFormats.QR_CODE,Html5QrcodeSupportedFormats.DATA_MATRIX
+    ].filter(x=>x!==undefined),useBarCodeDetector:true,verbose:false});
+    let last='',lastAt=0;
+    await qr.start({facingMode:'environment'},{fps:12,qrbox:(w,h)=>({width:Math.floor(w*0.9),height:Math.floor(Math.min(h,w)*0.45)})},
+      txt=>{const n=Date.now();if(txt===last&&n-lastAt<1500)return;last=txt;lastAt=n;addText(txt,'ברקוד');},()=>{});
+    running=true;lastFound=compute().filter(h=>h.k==='exact'||h.k==='similar').length;
+    $('start').style.display='none';$('stop').style.display='block';
+    $('status').textContent='סורק אוטומטית. כוון אל הברקוד או אל המספר המודפס.';
+    if(!worker)await initOcr();
+    timer=setInterval(ocrLoop,1200);
+  }catch(e){
+    $('status').textContent='לא ניתן לפתוח מצלמה. אשר הרשאת מצלמה בדפדפן. ('+(e.message||e)+')';
+    $('reader').style.display='none';
+  }
 };
-$('scan').onclick=()=>ocr($('video'));
-$('photo').onclick=()=>$('file').click();
-$('file').onchange=async e=>{
-  const f=e.target.files[0];if(!f)return;
-  const bmp=await createImageBitmap(f);await ocr(bmp);e.target.value='';
+$('stop').onclick=async()=>{
+  running=false;clearInterval(timer);
+  try{await qr.stop();qr.clear();}catch(e){}
+  $('reader').style.display='none';$('stop').style.display='none';$('start').style.display='block';
+  $('status').textContent='המצלמה כבויה. התוצאות נשמרות עד איפוס.';
 };
-$('reset').onclick=()=>{seenText='';$('raw').textContent='';$('rawd').style.display='none';$('reset').style.display='none';$('status').textContent='';render();};
+$('reset').onclick=()=>{seenText='';lastFound=0;$('raw').textContent='';$('rawd').style.display='none';$('reset').style.display='none';render();};
 </script>
 </body>
 </html>
