@@ -141,6 +141,8 @@ function matchKind(text){
   }
   return 'yellow';
 }
+const SN_FMT=/^(Code128|Code39|Code93)$/i;
+const isEanLike=t=>/^\d{8}$|^\d{12,14}$/.test(t||'');
 function setBox(key,pts,text,kind){boxes.set(key,{pts,text,kind,ts:performance.now()});}
 function unrotate(p,m){
   const r=m.deg*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
@@ -154,6 +156,7 @@ async function barcodeTick(){
     try{
       if(bd){const r=await bd.detect(video);r.forEach(x=>{
         noteCode(x.rawValue);
+        if(!/code_128|code_39|code_93/i.test(x.format||'')||isEanLike(x.rawValue))return;
         setBox(x.rawValue,(x.cornerPoints||[]).map(p=>({x:p.x,y:p.y})),x.rawValue,matchKind(x.rawValue));
       });}
     }catch(e){}
@@ -164,8 +167,10 @@ async function barcodeTick(){
         const r=await ZXingWASM.readBarcodes(m.data,{tryHarder:true,tryRotate:true,maxNumberOfSymbols:8,formats:ZX_FORMATS,returnErrors:true});
         r.forEach((x,i)=>{
           const P=x.position;if(!P)return;
+          if(x.isValid&&x.text)noteCode(x.text);
+          if(!SN_FMT.test(x.format||'')||isEanLike(x.text))return;
           const pts=[P.topLeft,P.topRight,P.bottomRight,P.bottomLeft].map(p=>unrotate(p,m));
-          if(x.isValid&&x.text){noteCode(x.text);setBox(x.text,pts,x.text,matchKind(x.text));}
+          if(x.isValid&&x.text){setBox(x.text,pts,x.text,matchKind(x.text));}
           else{const cx=Math.round((pts[0].x+pts[2].x)/2/40),cy=Math.round((pts[0].y+pts[2].y)/2/40);setBox('err'+cx+'_'+cy,pts,'',"red");}
         });
       }catch(e){}
@@ -195,12 +200,15 @@ function drawOverlay(){
     const g=cv.getContext('2d');g.direction='ltr';g.textAlign='left';g.clearRect(0,0,cw,ch);
     const k=cw/v.videoWidth,now=performance.now();
     let live=0;
+    const okBoxes=[...boxes.values()].filter(b=>b.kind!=='red'&&now-b.ts<900&&b.pts.length>=4).map(b=>{const q=fatten(b.pts);return {x0:Math.min(...q.map(p=>p.x)),x1:Math.max(...q.map(p=>p.x)),y0:Math.min(...q.map(p=>p.y)),y1:Math.max(...q.map(p=>p.y))};});
     // draw red first, then yellow, green on top
     const order={red:0,yellow:1,green:2};
     [...boxes.entries()].sort((a,b)=>order[a[1].kind]-order[b[1].kind]).forEach(([key,b])=>{
       const age=now-b.ts;
       if(age>900){boxes.delete(key);return;}
       if(b.pts.length<4)return;
+      if(b.kind==='red'){const cx=b.pts.reduce((a,p)=>a+p.x,0)/4,cy=b.pts.reduce((a,p)=>a+p.y,0)/4;
+        if(okBoxes.some(o=>cx>=o.x0&&cx<=o.x1&&cy>=o.y0-20&&cy<=o.y1+20))return;}
       live++;
       g.globalAlpha=Math.max(0.25,1-age/900);
       g.strokeStyle=COL[b.kind];g.lineWidth=b.kind==='green'?5:4;g.lineJoin='round';
@@ -216,11 +224,6 @@ function drawOverlay(){
         g.fillStyle=COL[b.kind];g.fillRect(X,Y-17,w,21);g.fillStyle=b.kind==='yellow'?'#000':'#fff';g.fillText(b.text,X+5,Y-1);
       }
     });
-    if(!live){ // searching: red reticle in the centre
-      g.globalAlpha=0.55+0.4*Math.sin(now/250);g.strokeStyle=COL.red;g.lineWidth=3;g.setLineDash([14,8]);
-      const rw=cw*0.8,rh=ch*0.28;g.strokeRect((cw-rw)/2,(ch-rh)/2,rw,rh);g.setLineDash([]);g.globalAlpha=1;
-      g.fillStyle=COL.red;g.font='bold 14px system-ui';g.fillText('מחפש ברקוד…',(cw-rw)/2+6,(ch-rh)/2-8);
-    }
   }
   requestAnimationFrame(drawOverlay);
 }
