@@ -15,7 +15,10 @@ button{font:600 17px inherit;font-family:inherit;border:0;border-radius:14px;pad
 button.sec{background:#e3ded2;color:#111}
 button:disabled{opacity:.4}
 #reader{margin-top:10px;border-radius:14px;overflow:hidden;background:#000;display:none}
-#reader video{width:100%!important;display:block}
+#reader{position:relative}
+#reader video{width:100%;display:block}
+#ov{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+.legend{display:none;gap:12px;font-size:13px;margin-top:8px;flex-wrap:wrap}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-inline-end:4px}
 .cam{position:relative;margin-top:10px;border-radius:14px;overflow:hidden;background:#000;display:none}
 .cam video{width:100%;display:block;max-height:50vh;object-fit:cover}
 .cam .frame{position:absolute;inset:18% 6%;border:3px solid #fff8;border-radius:10px;pointer-events:none}
@@ -37,6 +40,7 @@ details{margin-top:12px;font-size:14px}pre{white-space:pre-wrap;word-break:break
 <div class="hint" id="count">אפשר גם עם פסיקים או רווחים. מינימום 3 תווים.</div>
 
 <div id="reader"></div>
+<div class="legend" id="legend"><span><i style="background:#e5252a"></i>קורא / מחפש</span><span><i style="background:#f5c400"></i>זוהה, לא ברשימה</span><span><i style="background:#1fb43a"></i>מהרשימה שלך</span></div>
 <button id="start">התחל סריקה אוטומטית</button>
 <button class="sec" id="stop" style="display:none">עצור מצלמה</button>
 <button class="sec" id="reset" style="display:none">אפס תוצאות</button>
@@ -102,6 +106,7 @@ function noteCode(txt){
     $('codes').appendChild(chip);$('codesw').style.display='block';
   }
   addText(txt,'ברקוד');
+  $('status').textContent='נקלט: '+txt;
 }
 function frameCanvas(maxDim,crop){
   const sw=video.videoWidth,sh=video.videoHeight;
@@ -125,24 +130,99 @@ function rotatedFrame(maxDim,deg){
   const W=Math.ceil(w*Math.cos(r)+h*Math.sin(r)),H=Math.ceil(h*Math.cos(r)+w*Math.sin(r));
   const c=document.createElement('canvas');c.width=W;c.height=H;const g=c.getContext('2d');
   g.fillStyle='#fff';g.fillRect(0,0,W,H);g.translate(W/2,H/2);g.rotate(deg*Math.PI/180);g.drawImage(video,-w/2,-h/2,w,h);
-  return g.getImageData(0,0,W,H);
+  return {data:g.getImageData(0,0,W,H),W,H,w,h,sc,deg};
+}
+const boxes=new Map(); // key -> {pts,text,kind,ts}
+function matchKind(text){
+  const t=norm(text),ft=fold(text);
+  for(const x of parse($('list').value)){
+    if(x.length<3)continue;
+    if(t.includes(x)||ft.includes(fold(x)))return 'green';
+  }
+  return 'yellow';
+}
+function setBox(key,pts,text,kind){boxes.set(key,{pts,text,kind,ts:performance.now()});}
+function unrotate(p,m){
+  const r=m.deg*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
+  const dx=p.x-m.W/2,dy=p.y-m.H/2;
+  const x=dx*c+dy*s,y=-dx*s+dy*c;
+  return {x:(x+m.w/2)/m.sc,y:(y+m.h/2)/m.sc};
 }
 async function barcodeTick(){
   if(!running)return;
   if(video&&video.videoWidth){
     try{
-      if(bd){const r=await bd.detect(video);r.forEach(x=>noteCode(x.rawValue));}
+      if(bd){const r=await bd.detect(video);r.forEach(x=>{
+        noteCode(x.rawValue);
+        setBox(x.rawValue,(x.cornerPoints||[]).map(p=>({x:p.x,y:p.y})),x.rawValue,matchKind(x.rawValue));
+      });}
     }catch(e){}
     if(zxReady){
       try{
         const deg=ANGLES[angIdx++%ANGLES.length];
-        const d=rotatedFrame(1280,deg);
-        const r=await ZXingWASM.readBarcodes(d,{tryHarder:true,tryRotate:true,maxNumberOfSymbols:8,formats:ZX_FORMATS});
-        r.forEach(x=>noteCode(x.text));
+        const m=rotatedFrame(1280,deg);
+        const r=await ZXingWASM.readBarcodes(m.data,{tryHarder:true,tryRotate:true,maxNumberOfSymbols:8,formats:ZX_FORMATS,returnErrors:true});
+        r.forEach((x,i)=>{
+          const P=x.position;if(!P)return;
+          const pts=[P.topLeft,P.topRight,P.bottomRight,P.bottomLeft].map(p=>unrotate(p,m));
+          if(x.isValid&&x.text){noteCode(x.text);setBox(x.text,pts,x.text,matchKind(x.text));}
+          else{const cx=Math.round((pts[0].x+pts[2].x)/2/40),cy=Math.round((pts[0].y+pts[2].y)/2/40);setBox('err'+cx+'_'+cy,pts,'',"red");}
+        });
       }catch(e){}
     }
   }
   tickTimer=setTimeout(barcodeTick,60);
+}
+function fatten(p){
+  // 1D barcodes come back as a thin line; give them a visible height
+  const ux=((p[1].x-p[0].x)+(p[2].x-p[3].x))/2,uy=((p[1].y-p[0].y)+(p[2].y-p[3].y))/2;
+  const vx=((p[3].x-p[0].x)+(p[2].x-p[1].x))/2,vy=((p[3].y-p[0].y)+(p[2].y-p[1].y))/2;
+  const wl=Math.hypot(ux,uy)||1,hl=Math.hypot(vx,vy);
+  const cx=(p[0].x+p[1].x+p[2].x+p[3].x)/4,cy=(p[0].y+p[1].y+p[2].y+p[3].y)/4;
+  const nx=-uy/wl,ny=ux/wl;
+  const H=Math.max(hl,wl*0.22);
+  const a=wl*0.55,h=H*0.6;
+  const e=[[-1,-1],[1,-1],[1,1],[-1,1]];
+  return e.map(([sx,sy])=>({x:cx+ux/wl*a*sx+nx*h*sy,y:cy+uy/wl*a*sx+ny*h*sy}));
+}
+const COL={red:'#e5252a',yellow:'#f5c400',green:'#1fb43a'};
+function drawOverlay(){
+  if(!running){return;}
+  const cv=$('ov'),v=video;
+  if(v&&v.videoWidth){
+    const cw=v.clientWidth,ch=v.clientHeight;
+    if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch;}
+    const g=cv.getContext('2d');g.direction='ltr';g.textAlign='left';g.clearRect(0,0,cw,ch);
+    const k=cw/v.videoWidth,now=performance.now();
+    let live=0;
+    // draw red first, then yellow, green on top
+    const order={red:0,yellow:1,green:2};
+    [...boxes.entries()].sort((a,b)=>order[a[1].kind]-order[b[1].kind]).forEach(([key,b])=>{
+      const age=now-b.ts;
+      if(age>900){boxes.delete(key);return;}
+      if(b.pts.length<4)return;
+      live++;
+      g.globalAlpha=Math.max(0.25,1-age/900);
+      g.strokeStyle=COL[b.kind];g.lineWidth=b.kind==='green'?5:4;g.lineJoin='round';
+      const q=fatten(b.pts);
+      g.beginPath();
+      q.forEach((p,i)=>{const x=p.x*k,y=p.y*k;i?g.lineTo(x,y):g.moveTo(x,y);});
+      g.closePath();g.stroke();
+      g.fillStyle=COL[b.kind];g.globalAlpha=g.globalAlpha*0.18;g.fill();g.globalAlpha=1;
+      if(b.text){
+        const qq=fatten(b.pts);const tx=Math.min(...qq.map(p=>p.x))*k,ty=Math.min(...qq.map(p=>p.y))*k;
+        g.font='bold 15px ui-monospace,monospace';const w=g.measureText(b.text).width+10;
+        const X=Math.max(2,Math.min(cw-w-2,tx)),Y=Math.max(20,ty-6);
+        g.fillStyle=COL[b.kind];g.fillRect(X,Y-17,w,21);g.fillStyle=b.kind==='yellow'?'#000':'#fff';g.fillText(b.text,X+5,Y-1);
+      }
+    });
+    if(!live){ // searching: red reticle in the centre
+      g.globalAlpha=0.55+0.4*Math.sin(now/250);g.strokeStyle=COL.red;g.lineWidth=3;g.setLineDash([14,8]);
+      const rw=cw*0.8,rh=ch*0.28;g.strokeRect((cw-rw)/2,(ch-rh)/2,rw,rh);g.setLineDash([]);g.globalAlpha=1;
+      g.fillStyle=COL.red;g.font='bold 14px system-ui';g.fillText('מחפש ברקוד…',(cw-rw)/2+6,(ch-rh)/2-8);
+    }
+  }
+  requestAnimationFrame(drawOverlay);
 }
 async function ocrLoop(){
   if(!running||busy||!worker||!video||!video.videoWidth)return;
@@ -169,14 +249,14 @@ $('start').onclick=async()=>{
     $('status').textContent='מפעיל מצלמה אחורית…';
     const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
     video=document.createElement('video');video.setAttribute('playsinline','');video.muted=true;video.srcObject=stream;
-    $('reader').innerHTML='';$('reader').appendChild(video);$('reader').style.display='block';
+    $('reader').innerHTML='';$('reader').appendChild(video);const ov=document.createElement('canvas');ov.id='ov';$('reader').appendChild(ov);$('reader').style.display='block';
     await video.play();
     if(hasBD){try{bd=new BarcodeDetector();}catch(e){bd=null;}}
     initZx();
     running=true;lastFound=compute().filter(h=>h.k==='exact'||h.k==='similar').length;
     $('start').style.display='none';$('stop').style.display='block';
     $('status').textContent='סורק אוטומטית. כוון אל הברקוד או אל המספר המודפס.';
-    barcodeTick();
+    barcodeTick();drawOverlay();$('legend').style.display='flex';
     if(!worker)await initOcr();
     timer=setInterval(ocrLoop,3000);
   }catch(e){
@@ -187,7 +267,7 @@ $('start').onclick=async()=>{
 $('stop').onclick=()=>{
   running=false;clearInterval(timer);clearTimeout(tickTimer);
   try{video.srcObject.getTracks().forEach(t=>t.stop());}catch(e){}
-  $('reader').style.display='none';$('stop').style.display='none';$('start').style.display='block';
+  $('reader').style.display='none';$('legend').style.display='none';boxes.clear();$('stop').style.display='none';$('start').style.display='block';
   $('status').textContent='המצלמה כבויה. התוצאות נשמרות עד איפוס.';
 };
 $('reset').onclick=()=>{seenCodes.clear();$('codes').innerHTML='';$('codesw').style.display='none';seenText='';lastFound=0;$('raw').textContent='';$('rawd').style.display='none';$('reset').style.display='none';render();};
