@@ -25,6 +25,7 @@ button:disabled{opacity:.4}
 ul{list-style:none;padding:0;margin:10px 0 0;display:flex;flex-direction:column;gap:8px}
 li{display:flex;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:12px;font-size:15px}
 li b{font-family:ui-monospace,Menlo,monospace;direction:ltr;word-break:break-all}
+#codes{display:flex;flex-wrap:wrap;gap:6px}.chip{font:13px ui-monospace,monospace;direction:ltr;background:#fff;border-radius:8px;padding:5px 8px}.chip.ean{opacity:.5}
 li.exact{background:#dff5e1;color:#0b5a1a}li.similar{background:#fff1cc;color:#6a4a00}li.none{background:#fde1e1;color:#8a1313}
 details{margin-top:12px;font-size:14px}pre{white-space:pre-wrap;word-break:break-all;background:#fff;padding:10px;border-radius:8px;direction:ltr;text-align:left}
 </style>
@@ -39,12 +40,14 @@ details{margin-top:12px;font-size:14px}pre{white-space:pre-wrap;word-break:break
 <button id="start">התחל סריקה אוטומטית</button>
 <button class="sec" id="stop" style="display:none">עצור מצלמה</button>
 <button class="sec" id="reset" style="display:none">אפס תוצאות</button>
+<div id="hidden" style="display:none"></div>
+<div id="codesw" style="display:none"><label>ברקודים שזוהו</label><div id="codes"></div></div>
 <div id="status" role="status"></div>
 <div id="out"></div>
 <details id="rawd" style="display:none"><summary>מה שנקרא (ברקוד וטקסט)</summary><pre id="raw"></pre></details>
 <div class="hint" style="margin-top:18px">התמונה נקראת בטלפון. לא נשמר ולא נשלח כלום.</div>
 
-<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/iife/reader/index.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
@@ -87,16 +90,66 @@ function addText(txt,src){
 }
 $('list').addEventListener('input',render);
 
+
+const hasBD='BarcodeDetector' in window;
+let bd=null, video=null, tickTimer=null, decoder=null, tickBusy=false, seenCodes=new Map();
+
+function noteCode(txt){
+  if(!txt)return;
+  if(!seenCodes.has(txt)){seenCodes.set(txt,1);
+    const isEan=/^\d{8}$|^\d{12,14}$/.test(txt);
+    const chip=document.createElement('span');chip.className='chip'+(isEan?' ean':'');chip.textContent=txt+(isEan?' (EAN/UPC)':'');
+    $('codes').appendChild(chip);$('codesw').style.display='block';
+  }
+  addText(txt,'ברקוד');
+}
+function frameCanvas(maxDim,crop){
+  const sw=video.videoWidth,sh=video.videoHeight;
+  const cx=crop?crop.x*sw:0,cy=crop?crop.y*sh:0,cw=crop?crop.w*sw:sw,ch=crop?crop.h*sh:sh;
+  const sc=Math.min(1,maxDim/Math.max(cw,ch)),c=document.createElement('canvas');
+  c.width=Math.round(cw*sc);c.height=Math.round(ch*sc);
+  c.getContext('2d').drawImage(video,cx,cy,cw,ch,0,0,c.width,c.height);return c;
+}
+const ANGLES=[0,-1,1,-2,2,-3,3,-1.5,1.5,-4,4,-0.5,0.5];
+let angIdx=0, zxReady=false;
+const ZX_FORMATS=['Code128','Code39','Code93','ITF','EAN13','EAN8','UPCA','UPCE','QRCode','DataMatrix'];
+function initZx(){
+  try{
+    ZXingWASM.prepareZXingModule({overrides:{locateFile:(p,pre)=>p.endsWith('.wasm')?'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/reader/'+p:pre+p},fireImmediately:true});
+    zxReady=true;
+  }catch(e){zxReady=false;}
+}
+function rotatedFrame(maxDim,deg){
+  const sw=video.videoWidth,sh=video.videoHeight,sc=Math.min(1,maxDim/Math.max(sw,sh));
+  const w=Math.round(sw*sc),h=Math.round(sh*sc),r=Math.abs(deg)*Math.PI/180;
+  const W=Math.ceil(w*Math.cos(r)+h*Math.sin(r)),H=Math.ceil(h*Math.cos(r)+w*Math.sin(r));
+  const c=document.createElement('canvas');c.width=W;c.height=H;const g=c.getContext('2d');
+  g.fillStyle='#fff';g.fillRect(0,0,W,H);g.translate(W/2,H/2);g.rotate(deg*Math.PI/180);g.drawImage(video,-w/2,-h/2,w,h);
+  return g.getImageData(0,0,W,H);
+}
+async function barcodeTick(){
+  if(!running)return;
+  if(video&&video.videoWidth){
+    try{
+      if(bd){const r=await bd.detect(video);r.forEach(x=>noteCode(x.rawValue));}
+    }catch(e){}
+    if(zxReady){
+      try{
+        const deg=ANGLES[angIdx++%ANGLES.length];
+        const d=rotatedFrame(1280,deg);
+        const r=await ZXingWASM.readBarcodes(d,{tryHarder:true,tryRotate:true,maxNumberOfSymbols:8,formats:ZX_FORMATS});
+        r.forEach(x=>noteCode(x.text));
+      }catch(e){}
+    }
+  }
+  tickTimer=setTimeout(barcodeTick,60);
+}
 async function ocrLoop(){
-  if(!running||busy)return;
-  const v=document.querySelector('#reader video');
-  if(!v||!v.videoWidth||!worker)return;
+  if(!running||busy||!worker||!video||!video.videoWidth)return;
   busy=true;
   try{
-    const c=document.createElement('canvas');
-    const sc=Math.min(1,1600/Math.max(v.videoWidth,v.videoHeight));
-    c.width=Math.round(v.videoWidth*sc);c.height=Math.round(v.videoHeight*sc);
-    const g=c.getContext('2d');g.filter='grayscale(1) contrast(1.4)';g.drawImage(v,0,0,c.width,c.height);
+    const c=frameCanvas(1600,null);
+    const g=c.getContext('2d');const img=g.getImageData(0,0,c.width,c.height);
     const {data}=await worker.recognize(c);
     addText(data.text,'טקסט');
   }catch(e){}
@@ -111,36 +164,33 @@ async function initOcr(){
 
 $('start').onclick=async()=>{
   if(!parse($('list').value).length){$('status').textContent='קודם הכנס סיריאלים לחיפוש.';return;}
-  if(typeof Html5Qrcode==='undefined'){$('status').textContent='ספריית הסריקה לא נטענה. בדוק חיבור לאינטרנט.';return;}
   if(!window.isSecureContext){$('status').textContent='מצלמה דורשת חיבור מאובטח (HTTPS).';return;}
   try{
     $('status').textContent='מפעיל מצלמה אחורית…';
-    $('reader').style.display='block';
-    qr=new Html5Qrcode('reader',{formatsToSupport:[
-      Html5QrcodeSupportedFormats.CODE_128,Html5QrcodeSupportedFormats.CODE_39,Html5QrcodeSupportedFormats.CODE_93,
-      Html5QrcodeSupportedFormats.EAN_13,Html5QrcodeSupportedFormats.EAN_8,Html5QrcodeSupportedFormats.UPC_A,
-      Html5QrcodeSupportedFormats.ITF,Html5QrcodeSupportedFormats.CODABAR,Html5QrcodeSupportedFormats.QR_CODE,Html5QrcodeSupportedFormats.DATA_MATRIX
-    ].filter(x=>x!==undefined),useBarCodeDetector:true,verbose:false});
-    let last='',lastAt=0;
-    await qr.start({facingMode:'environment'},{fps:12,qrbox:(w,h)=>({width:Math.floor(w*0.9),height:Math.floor(Math.min(h,w)*0.45)})},
-      txt=>{const n=Date.now();if(txt===last&&n-lastAt<1500)return;last=txt;lastAt=n;addText(txt,'ברקוד');},()=>{});
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
+    video=document.createElement('video');video.setAttribute('playsinline','');video.muted=true;video.srcObject=stream;
+    $('reader').innerHTML='';$('reader').appendChild(video);$('reader').style.display='block';
+    await video.play();
+    if(hasBD){try{bd=new BarcodeDetector();}catch(e){bd=null;}}
+    initZx();
     running=true;lastFound=compute().filter(h=>h.k==='exact'||h.k==='similar').length;
     $('start').style.display='none';$('stop').style.display='block';
     $('status').textContent='סורק אוטומטית. כוון אל הברקוד או אל המספר המודפס.';
+    barcodeTick();
     if(!worker)await initOcr();
-    timer=setInterval(ocrLoop,1200);
+    timer=setInterval(ocrLoop,3000);
   }catch(e){
     $('status').textContent='לא ניתן לפתוח מצלמה. אשר הרשאת מצלמה בדפדפן. ('+(e.message||e)+')';
     $('reader').style.display='none';
   }
 };
-$('stop').onclick=async()=>{
-  running=false;clearInterval(timer);
-  try{await qr.stop();qr.clear();}catch(e){}
+$('stop').onclick=()=>{
+  running=false;clearInterval(timer);clearTimeout(tickTimer);
+  try{video.srcObject.getTracks().forEach(t=>t.stop());}catch(e){}
   $('reader').style.display='none';$('stop').style.display='none';$('start').style.display='block';
   $('status').textContent='המצלמה כבויה. התוצאות נשמרות עד איפוס.';
 };
-$('reset').onclick=()=>{seenText='';lastFound=0;$('raw').textContent='';$('rawd').style.display='none';$('reset').style.display='none';render();};
+$('reset').onclick=()=>{seenCodes.clear();$('codes').innerHTML='';$('codesw').style.display='none';seenText='';lastFound=0;$('raw').textContent='';$('rawd').style.display='none';$('reset').style.display='none';render();};
 </script>
 </body>
 </html>
